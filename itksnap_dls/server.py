@@ -4,7 +4,8 @@ from fastapi.routing import APIRoute
 from fastapi.exceptions import RequestValidationError
 from importlib.metadata import version
 from .session import session_manager, PREPARED_SESSION_ID
-from .segment import get_model_listing, instantiate_model_wrapper, nnInteractiveWrapper
+from .segment import get_model_listing, instantiate_model_wrapper
+from .models.nninteractive import nnInteractiveWrapper
 import SimpleITK as sitk
 import base64
 import numpy as np

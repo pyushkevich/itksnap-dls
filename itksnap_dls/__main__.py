@@ -3,7 +3,7 @@ import argparse
 import socket
 import ipaddress
 from .server import app
-from .segment import global_config
+from .config import global_config
 import torch.cuda
 
 def get_args():
@@ -164,7 +164,8 @@ if __name__ == "__main__":
     
     # Special mode to run setup only
     if args.setup_only:
-        from .segment import nnInteractiveWrapper, SAM2Wrapper
+        from .models.nninteractive import nnInteractiveWrapper
+        from .models.sam2 import SAM2Wrapper
         print(f'Running setup only, downloading models to {args.models_path}')
         nni = nnInteractiveWrapper(config=global_config)
         print(f'nnInteractive Setup complete. Models are available at {nni.model_path}')

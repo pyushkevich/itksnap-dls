@@ -16,7 +16,8 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from itksnap_dls import segment
+from itksnap_dls import config
+from itksnap_dls.models.nninteractive import nnInteractiveWrapper
 from itksnap_dls.server import app
 from itksnap_dls.session import session_manager
 
@@ -25,7 +26,7 @@ DIMS = [24, 20, 12]  # x, y, z
 
 @pytest.fixture
 def client():
-    segment.global_config.mock_models = True
+    config.global_config.mock_models = True
     session_manager.sessions.clear()
     session_manager.max_sessions = 3
     yield TestClient(app)
@@ -150,11 +151,11 @@ def test_insecure_mode_survives_changed_huggingface_internals(monkeypatch, capsy
     if not hasattr(hf, "set_client_factory"):
         pytest.skip("this huggingface_hub uses configure_http_backend")
     from huggingface_hub.utils import _http
-    monkeypatch.setattr(segment.global_config, "https_verify", False)
+    monkeypatch.setattr(config.global_config, "https_verify", False)
     monkeypatch.delattr(_http, "hf_request_event_hook")
     set_factory = []
     monkeypatch.setattr(hf, "set_client_factory", lambda f: set_factory.append(f))
-    segment.config_hf_backend()
+    config.config_hf_backend()
     assert not set_factory
     assert "can't be turned off" in capsys.readouterr().out
 
@@ -163,9 +164,9 @@ def test_insecure_mode_survives_changed_huggingface_internals(monkeypatch, capsy
 def test_restore_state_is_exact_with_the_real_model():
     import SimpleITK as sitk
     import torch
-    segment.global_config.mock_models = False
-    segment.global_config.device = "cuda" if torch.cuda.is_available() else "cpu"
-    segment.global_config.hf_models_path = os.environ.get("ITKSNAP_DLS_MODELS_PATH")
+    config.global_config.mock_models = False
+    config.global_config.device = "cuda" if torch.cuda.is_available() else "cpu"
+    config.global_config.hf_models_path = os.environ.get("ITKSNAP_DLS_MODELS_PATH")
 
     # Three bright balls in noise
     zz, yy, xx = np.mgrid[:48, :96, :96]
@@ -182,12 +183,12 @@ def test_restore_state_is_exact_with_the_real_model():
             out.append(sitk.GetArrayFromImage(seg.get_result()) > 0)
         return out
 
-    a = segment.nnInteractiveWrapper()
+    a = nnInteractiveWrapper()
     a.set_image(sitk_img)
     original = run(a, prompts)
 
     # A new session, put back to the state after three prompts, then the fourth
-    b = segment.nnInteractiveWrapper()
+    b = nnInteractiveWrapper()
     b.set_image(sitk_img)
     b.restore_state(original[2], [("point", p, fg) for p, fg in prompts[:3]])
     again = run(b, prompts[3:])[0]

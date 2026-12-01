@@ -34,8 +34,8 @@ Homepage = "https://github.com/pyushkevich/itksnap"
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["itksnap_dls" ]
+[tool.setuptools.packages.find]
+include = ["itksnap_dls*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -30,8 +30,13 @@ itksnap-dls/
 │   ├── __init__.py     # re-exports the FastAPI `app`
 │   ├── __main__.py     # CLI entry point: python -m itksnap_dls
 │   ├── server.py       # the FastAPI app and every route handler
-│   ├── segment.py      # configuration and the model wrappers
-│   └── session.py      # the in-memory session registry
+│   ├── config.py       # runtime configuration and the Hugging Face download client
+│   ├── segment.py      # the list of models: which wrappers, the listing, making one
+│   ├── session.py      # the in-memory session registry
+│   └── models/
+│       ├── base.py             # ModelWrapper, and MockModelWrapper for the mock models
+│       ├── nninteractive/      # nnInteractiveWrapper and its mock
+│       └── sam2/               # SAM2Wrapper and its mock
 ├── docs/               # Sphinx sources (this guide lives here)
 ├── tests/
 ├── .github/workflows/python-publish.yml
@@ -47,19 +52,20 @@ There are three pieces, and the separation between them is what makes adding a m
 sessions. It does not know how any particular model works — it only calls the
 `ModelWrapper` interface.
 
-**`segment.py` owns models.** Each supported model is a `ModelWrapper` subclass that
-adapts that model to a single common interface. This is the layer to extend.
+**`models/` owns models.** Each supported model is a package with a `ModelWrapper` subclass
+that adapts that model to a single common interface, and a mock stand-in. This is the
+layer to extend. `segment.py` lists the models.
 
 **`session.py` owns state.** A `SessionManager` singleton maps a session ID to the live
 `ModelWrapper` instance holding that client's image and interaction state.
 
 ```
-ITK-SNAP  ──HTTP──▶  server.py  ──▶  session.py  ──▶  ModelWrapper (segment.py)  ──▶  PyTorch
+ITK-SNAP  ──HTTP──▶  server.py  ──▶  session.py  ──▶  ModelWrapper (models/)  ──▶  PyTorch
 ```
 
 ### `__main__.py` — entry point
 
-Parses CLI arguments, populates the `global_config` object imported from `segment.py`,
+Parses CLI arguments, populates the `global_config` object imported from `config.py`,
 optionally opens an ngrok tunnel, prints a connection banner listing the reachable
 addresses, and starts Uvicorn.
 
@@ -84,7 +90,7 @@ no inference: point clicks paint a small ball, scribbles are dilated, and lassos
 as-is. This makes it possible to test the server and the ITK-SNAP client on a machine
 without a GPU.
 
-### `segment.py` — configuration and models
+### `config.py` — configuration
 
 **`SegmentServerConfig`** holds runtime settings — `hf_models_path`, `device`,
 `n_cpu_threads`, `https_verify`, `https_enabled`. A single module-level instance,
@@ -95,7 +101,9 @@ to every wrapper constructor.
 `configure_http_backend` and `set_client_factory` APIs depending on the installed version,
 and disabling certificate verification when `--insecure` was passed.
 
-**`ModelWrapper`** is the interface every model implements. The class attributes declare
+### `models/` and `segment.py` — the models
+
+**`ModelWrapper`** (`models/base.py`) is the interface every model implements. The class attributes declare
 what the model can do, and are what `/v2/models` reports to the client:
 
 | Attribute      | Meaning                                                            |
@@ -131,10 +139,13 @@ what it would have at that point; replaying the prompts matters, since the mask 
 slightly different predictions. With no prompts, `restore_state` starts an object from an
 existing mask.
 
-Two wrappers ship today: **`nnInteractiveWrapper`** (3D, single-channel, all four
-interaction types) and **`SAM2Wrapper`** (point interactions).
+Two wrappers ship today, each in its own package: **`nnInteractiveWrapper`**
+(`models/nninteractive/`; 3D, single-channel, all four interaction types) and
+**`SAM2Wrapper`** (`models/sam2/`; point interactions). Each package also has the model's
+mock stand-in, a subclass of `MockModelWrapper` with the same ID and capabilities.
 
-**`get_model_listing()`** builds the `/v2/models` response by reading the class attributes
+In `segment.py`, **`get_model_classes()`** returns the wrappers, or their mocks with
+`--mock-models`. **`get_model_listing()`** builds the `/v2/models` response by reading the class attributes
 of each registered wrapper. **`instantiate_model_wrapper(repo_id, config)`** maps an `ID`
 back to a constructed wrapper.
 
@@ -228,10 +239,11 @@ sphinx-build -b html docs docs/_build/html
 
 ## Adding a model
 
-The model layer is designed so that this touches one file plus one line elsewhere.
+The model layer is designed so that this touches one new package plus one line elsewhere.
 
-**1. Write the wrapper** in `segment.py`, declaring its capabilities and implementing the
-lifecycle methods:
+**1. Write the wrapper** in a new package, `models/mymodel/` (with `wrapper.py`, and an
+`__init__.py` that imports the wrapper and its mock), declaring its capabilities and
+implementing the lifecycle methods:
 
 ```python
 class MyModelWrapper(ModelWrapper):
@@ -258,10 +270,12 @@ class MyModelWrapper(ModelWrapper):
         ...
 ```
 
-Only implement the interaction methods you list in `INTERACTIONS`.
+Only implement the interaction methods you list in `INTERACTIONS`. Add a mock next to it
+(`class MyModelMockWrapper(MockModelWrapper)` copying the class attributes), so the server
+and ITK-SNAP can be tested with the model on a machine without a GPU.
 
-**2. Register it** in the two places `segment.py` enumerates models — the `models` list in
-`get_model_listing()` and the branch in `instantiate_model_wrapper()`.
+**2. Register it** in `get_model_classes()` in `segment.py`, in both lists (the wrappers,
+and the mocks).
 
 **3. Declare heavy dependencies as an optional extra** in `pyproject.toml`, following the
 `totalseg` extra, rather than adding them to the base dependencies. The base install
@@ -285,7 +299,7 @@ add a new one and let old clients keep using the old path.
 ## Conventions
 
 - **The wrapper interface is the extension point.** Model-specific behavior belongs in
-  `segment.py`; if you find yourself adding an `if model_id == ...` branch to `server.py`,
+  the model's package under `models/`; if you find yourself adding an `if model_id == ...` branch to `server.py`,
   the capability probably belongs on `ModelWrapper` instead.
 - **Configuration flows through `global_config`,** populated once at startup. Wrappers take
   it as a defaulted constructor argument, which keeps them testable with a custom config.

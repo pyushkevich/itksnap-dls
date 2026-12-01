@@ -64,7 +64,11 @@ All server code lives in `itksnap_dls/`:
 |------|------|
 | `__main__.py` | CLI entry point; argument parsing, GPU detection, ngrok setup, uvicorn launch |
 | `server.py` | FastAPI app; all HTTP endpoints |
-| `segment.py` | Model wrappers (`nnInteractiveWrapper`, `SAM2Wrapper`), their mock stand-ins (`MockModelWrapper` subclasses), and `SegmentServerConfig` |
+| `config.py` | `SegmentServerConfig` (`global_config`) and `config_hf_backend()` |
+| `segment.py` | The list of models: `get_model_classes()` (real or mock), `get_model_listing()`, `instantiate_model_wrapper()` |
+| `models/base.py` | `ModelWrapper`, the interface every model implements, and `MockModelWrapper` |
+| `models/nninteractive/` | `nnInteractiveWrapper` and `nnInteractiveMockWrapper` |
+| `models/sam2/` | `SAM2Wrapper` and `SAM2MockWrapper` |
 | `session.py` | In-memory `SessionManager` keyed by UUID string |
 
 **Request flow:**
@@ -77,7 +81,7 @@ All server code lives in `itksnap_dls/`:
 
 **Image encoding convention:** Images are transmitted as raw float32 bytes, gzip-compressed, with a separate JSON `metadata` field containing `dimensions` (list, x-y-z order) and `components_per_pixel`. ITK index ordering is reversed relative to numpy array ordering — `nnInteractiveWrapper.add_point_interaction` handles this with `index_itk[::-1]`.
 
-**`SegmentServerConfig`** is a global singleton (`global_config` in `segment.py`) mutated by `__main__.py` before models are loaded. It controls device, models cache path, HTTPS behavior, and `mock_models`.
+**`SegmentServerConfig`** is a global singleton (`global_config` in `config.py`) mutated by `__main__.py` before models are loaded. It controls device, models cache path, HTTPS behavior, and `mock_models`.
 
 **Mock models:** with `--mock-models`, `get_model_classes()` returns `nnInteractiveMockWrapper` and `SAM2MockWrapper` instead of the real wrappers. They advertise the same IDs and capabilities but perform no inference (points paint a ball, scribbles are dilated, lassos are used as-is), so the server and ITK-SNAP client can be tested on CPU without downloading models. Both `/v2/models` and `start_session` go through `get_model_classes()`.
 
