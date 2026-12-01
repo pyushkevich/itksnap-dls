@@ -44,6 +44,18 @@ python -m build
 
 Publishing to PyPI is automated by `.github/workflows/python-publish.yml`, which runs when a GitHub release is published and can also be started manually (`gh workflow run python-publish.yml`). Bump `version` in `pyproject.toml` first: PyPI rejects re-uploads of an existing version, so a second run for the same version fails at the publish step.
 
+## Tests
+
+```bash
+pip install -e ".[test]" && pytest
+```
+
+`tests/test_server.py` drives the app with the mock models. The check that `restore_state` is exact with the real nnInteractive model runs only with `ITKSNAP_DLS_TEST_REAL=1` (it needs a GPU and the model; `ITKSNAP_DLS_MODELS_PATH` points at downloaded models).
+
+## Sessions
+
+Each session holds a model on the GPU, so `SessionManager` keeps at most 3 (`ITKSNAP_DLS_MAX_SESSIONS`): `start_session` first ends the least recently used ones. Clients whose session was ended get `{"error": "Invalid session"}`.
+
 ## Code architecture
 
 All server code lives in `itksnap_dls/`:
@@ -79,4 +91,5 @@ All server code lives in `itksnap_dls/`:
 `POST /process_scribble_interaction/{session_id}` — same multipart format as upload_raw, plus `foreground`  
 `POST /process_lasso_interaction/{session_id}` — same  
 `GET /v2/reset_interactions/{session_id}` — clears all interactions for a session  
+`POST /v2/restore_state/{session_id}` — puts the session back to an earlier state of the current object: multipart `file` (the mask after interaction k, like upload_raw), `metadata`, and `prompts` (JSON list of the prompts of interactions 1..k, points inline, scribble/lasso volumes as further form fields). The prompts are added again without running the model, so the next prediction is exactly what it would have been. Models advertise it with `"restore_state": true` in `/v2/models`  
 `GET /v2/end_session/{session_id}` — frees the session

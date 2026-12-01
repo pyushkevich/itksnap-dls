@@ -104,6 +104,7 @@ what the model can do, and are what `/v2/models` reports to the client:
 | `DIMENSIONS`   | `2` or `3`                                                          |
 | `CHANNELS`     | Supported channel counts; an empty list means any                  |
 | `INTERACTIONS` | Interaction types supported, e.g. `["point", "box", "scribble", "lasso"]` |
+| `SUPPORTS_RESTORE` | Whether `restore_state` is implemented (reported as `restore_state`) |
 
 The instance methods form the segmentation lifecycle:
 
@@ -114,10 +115,21 @@ The instance methods form the segmentation lifecycle:
 | `add_scribble_interaction(sitk_image, include_interaction)` | Apply a scribble mask                 |
 | `add_lasso_interaction(sitk_image, include_interaction)`    | Apply a lasso mask                    |
 | `reset_interactions()`                              | Clear prompts, keep the loaded image         |
+| `restore_state(mask_arr, prompts)`                  | Put the session back to an earlier state of the current object (see below) |
 | `get_result()`                                      | Return the current mask as a SimpleITK image |
 
 `include_interaction` distinguishes a positive prompt (include this region) from a negative
-one (exclude it).
+one (exclude it). The `add_*_interaction` methods return the bounding box of the region that
+changed (numpy order), or `None`.
+
+**`restore_state`** lets a client undo and redo on the server. The client keeps the history
+of the object it is working on (the mask after each interaction, and the prompts) and, when
+the user undoes or redoes, sends the mask after interaction *k* with the prompts of
+interactions 1 to *k*. The wrapper makes the mask the previous segmentation and adds the
+prompts again, in order, without running the model. nnInteractive then predicts exactly
+what it would have at that point; replaying the prompts matters, since the mask alone gives
+slightly different predictions. With no prompts, `restore_state` starts an object from an
+existing mask.
 
 Two wrappers ship today: **`nnInteractiveWrapper`** (3D, single-channel, all four
 interaction types) and **`SAM2Wrapper`** (point interactions).
@@ -128,17 +140,20 @@ back to a constructed wrapper.
 
 ### `session.py` — session state
 
-`SessionManager` is a thin dictionary wrapper — `create_session`, `get_session`,
-`delete_session` — with a module-level singleton, `session_manager`. A session's value is
-the live `ModelWrapper`, which is holding the image on the GPU.
+`SessionManager` maps session IDs to sessions — `create_session`, `get_session`,
+`delete_session`, `make_room` — with a module-level singleton, `session_manager`. A
+session's value is the live `ModelWrapper`, which is holding the model and the image on the
+GPU.
 
 Two consequences worth knowing:
 
 - **Sessions are in-memory and per-process.** Restarting the server drops every session,
   and the server cannot be scaled across multiple worker processes without a shared store.
-- **Sessions are freed only when the client calls `/end_session`.** A client that
-  disconnects without ending its session leaves the image resident in GPU memory. If you
-  are debugging "the GPU filled up," this is the first thing to check.
+- **There are at most a few sessions.** Clients don't always end their sessions (a crash,
+  a closed laptop), and each one holds a model on the GPU. So before a session is started,
+  `make_room` ends the least recently used ones, keeping at most 3
+  (`ITKSNAP_DLS_MAX_SESSIONS`). A client whose session was ended gets
+  `{"error": "Invalid session"}` and should start a new one.
 
 ### `server.py` — HTTP layer
 
@@ -151,7 +166,9 @@ add one:
 2. Decode any uploaded image.
 3. Call the corresponding `ModelWrapper` method.
 4. Threshold the result to a binary `int8` array, gzip it, base64-encode it, and return it
-   as `{"status": "success", "result": <base64>}`.
+   as `{"status": "success", "result": <base64>}`, with the time spent in the model
+   (`t_model`) and the region that changed (`bbox`, numpy order) when known. This is
+   `encode_result()`.
 5. Log timings for the inference and encoding steps.
 
 **Image transfer format.** Images move as gzip-compressed raw `float32` buffers plus a JSON
@@ -177,6 +194,7 @@ Results travel the other way as gzip-compressed base64-encoded binary masks.
 | POST   | `/process_scribble_interaction/{session_id}`  | Apply a scribble mask                            |
 | POST   | `/process_lasso_interaction/{session_id}`     | Apply a lasso mask                               |
 | GET    | `/v2/reset_interactions/{session_id}`         | Clear prompts, keep the image                    |
+| POST   | `/v2/restore_state/{session_id}`              | Put the session back to an earlier state: `file` (the mask, encoded like an image), `metadata`, and `prompts` (JSON list of `{"type": "point", "point": [x, y, z], "fg": …}` or `{"type": "scribble" \| "lasso", "file": <form field>, "fg": …}`) |
 | GET    | `/v2/end_session/{session_id}`                | End the session and free its memory              |
 
 FastAPI serves interactive documentation for all of this at `http://<host>:<port>/docs` —

@@ -1,13 +1,13 @@
 [project]
 name = "itksnap-dls"
-version = "0.1.6"
+version = "0.1.7"
 authors = [
   { name="Paul Yushkevich", email="pyushkevich@gmail.com" },
 ]
 description = "ITK-SNAP interactive deep learning segmentation server"
 dependencies = [
     'fastapi[standard]',
-    'nnInteractive',
+    'nnInteractive>=2.7.1',
     'huggingface_hub',
     'transformers',
     'ngrok',
@@ -24,6 +24,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Medical Science Apps."
 ]
 
+[project.optional-dependencies]
+test = ["pytest"]
+
 [project.urls]
 Homepage = "https://github.com/pyushkevich/itksnap"
 
@@ -33,3 +36,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["itksnap_dls" ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

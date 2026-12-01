@@ -35,13 +35,20 @@ def config_hf_backend():
         # is fine unless HTTPS verification is disabled. A replacement client must be built
         # like the default one: Huggingface answers downloads with redirects, so without
         # follow_redirects=True every download fails with '307 Temporary Redirect'
+        # These are huggingface_hub internals, which may change in a future
+        # version: then we can't turn off verification, but we don't stop
         from huggingface_hub.utils import _http
-        httpx_module = getattr(_http, 'httpx2', None) or _http.httpx
-        hf.set_client_factory(lambda : httpx_module.Client(
-            event_hooks={"request": [_http.hf_request_event_hook]},
-            follow_redirects=True,
-            timeout=None,
-            verify=global_config.https_verify))
+        httpx_module = getattr(_http, 'httpx2', None) or getattr(_http, 'httpx', None)
+        request_hook = getattr(_http, 'hf_request_event_hook', None)
+        if httpx_module is None or request_hook is None:
+            print(f'*** Warning: HTTPS verification can\'t be turned off for model downloads with '
+                  f'huggingface_hub {hf.__version__}, so it stays on ***')
+        else:
+            hf.set_client_factory(lambda : httpx_module.Client(
+                event_hooks={"request": [request_hook]},
+                follow_redirects=True,
+                timeout=None,
+                verify=global_config.https_verify))
     if not global_config.https_verify:
         urllib3.disable_warnings()
         print('*** Warning: HTTPS verification is disabled! ***')
@@ -59,6 +66,10 @@ class ModelWrapper:
     
     # Supported interaction types
     INTERACTIONS: list[str] = []
+
+    # Whether the model's state can be restored (restore_state), so that a
+    # client can undo and redo interactions on the server
+    SUPPORTS_RESTORE: bool = False
     
     def __init__(self):
         pass
@@ -74,6 +85,7 @@ class nnInteractiveWrapper(ModelWrapper):
     DIMENSIONS = 3
     CHANNELS = [1]
     INTERACTIONS = [ "point", "box", "scribble", "lasso" ]
+    SUPPORTS_RESTORE = True
     
     def __init__(self, config: SegmentServerConfig = global_config):
         super().__init__()
@@ -92,7 +104,10 @@ class nnInteractiveWrapper(ModelWrapper):
             use_torch_compile=False,
             verbose=False,
             torch_n_threads=config.n_cpu_threads,
-            do_autozoom=True
+            do_autozoom=True,
+            # Clients undo with restore_state, so nnInteractive's own undo,
+            # which keeps a copy of what each interaction overwrites, is not used
+            enable_undo=False
         )
         
         # Set it as the default session factory - to allow -k flag
@@ -129,17 +144,40 @@ class nnInteractiveWrapper(ModelWrapper):
         self.target_tensor = torch.zeros(img.shape[1:], dtype=torch.uint8)  # Must be 3D (x, y, z)
         self.session.set_target_buffer(self.target_tensor)
         
+    # The interactions return the bounding box of the region that changed, in
+    # numpy order, or None
     def add_point_interaction(self, index_itk, include_interaction):        
-        self.session.add_point_interaction(tuple(index_itk[::-1]), 
-                                           include_interaction=include_interaction)
+        return self.session.add_point_interaction(tuple(index_itk[::-1]), 
+                                                  include_interaction=include_interaction)
     
     def add_scribble_interaction(self, sitk_image, include_interaction):  
         img = sitk.GetArrayFromImage(sitk_image)      
-        self.session.add_scribble_interaction(img, include_interaction=include_interaction)
+        return self.session.add_scribble_interaction(img, include_interaction=include_interaction)
     
     def add_lasso_interaction(self, sitk_image, include_interaction):  
         img = sitk.GetArrayFromImage(sitk_image)      
-        self.session.add_lasso_interaction(img, include_interaction=include_interaction)
+        return self.session.add_lasso_interaction(img, include_interaction=include_interaction)
+
+    def restore_state(self, mask_arr, prompts):
+        """
+        Put the session in the state it had after some interactions on the
+        current object: the mask (numpy order) is the result after them, and
+        the prompts are added again, in the order they were made, without
+        running the model. The next interaction then predicts exactly what it
+        would have. With no prompts, this starts an object from the mask.
+        Each prompt is ("point", index_itk, fg) or ("scribble" | "lasso",
+        sitk_image, fg)
+        """
+        self.session.add_initial_seg_interaction(mask_arr.astype(np.uint8), run_prediction=False)
+        for kind, data, fg in prompts:
+            if kind == "point":
+                self.session.add_point_interaction(tuple(data[::-1]), include_interaction=fg, run_prediction=False)
+            elif kind == "scribble":
+                self.session.add_scribble_interaction(sitk.GetArrayFromImage(data), include_interaction=fg, run_prediction=False)
+            elif kind == "lasso":
+                self.session.add_lasso_interaction(sitk.GetArrayFromImage(data), include_interaction=fg, run_prediction=False)
+            else:
+                raise ValueError(f"Unknown prompt type {kind}")
     
     def reset_interactions(self):
         self.target_tensor = torch.zeros(self.target_tensor.shape, dtype=torch.uint8)
@@ -308,6 +346,10 @@ class MockModelWrapper(ModelWrapper):
     def reset_interactions(self):
         self.mask[:] = 0
 
+    def restore_state(self, mask_arr, prompts):
+        # The mask already has the effect of the prompts
+        self.mask[:] = mask_arr > 0
+
     def get_result(self) -> sitk.Image:
         result = sitk.GetImageFromArray(self.mask)
         result.CopyInformation(self.input_image)
@@ -318,6 +360,7 @@ class nnInteractiveMockWrapper(MockModelWrapper):
     DIMENSIONS = nnInteractiveWrapper.DIMENSIONS
     CHANNELS = nnInteractiveWrapper.CHANNELS
     INTERACTIONS = nnInteractiveWrapper.INTERACTIONS
+    SUPPORTS_RESTORE = nnInteractiveWrapper.SUPPORTS_RESTORE
 
 class SAM2MockWrapper(MockModelWrapper):
     ID = SAM2Wrapper.ID
@@ -339,7 +382,8 @@ def get_model_listing():
             "id": model.ID,
             "channels": model.CHANNELS,
             "dimensions": model.DIMENSIONS,
-            "interactions": model.INTERACTIONS
+            "interactions": model.INTERACTIONS,
+            "restore_state": model.SUPPORTS_RESTORE
         }
         model_list.append(model_info)   
     return model_list
