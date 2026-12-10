@@ -21,9 +21,12 @@ class ModelWrapper:
     # Whether the model's state can be restored (restore_state), so that a
     # client can undo and redo interactions on the server
     SUPPORTS_RESTORE: bool = False
-    
+
     def __init__(self):
-        pass
+        # The image the session works on, as the client sent it. The server
+        # keeps it here after set_image(), so that the masks the client sends
+        # can be put on the image's grid (see api_v3.read_mask)
+        self.image = None
 
 class MockModelWrapper(ModelWrapper):
     """
