@@ -15,8 +15,7 @@ import json
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal, Union
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from . import api_v3
 
 # API debugging
 class ValidationErrorLoggingRoute(APIRoute):
@@ -53,12 +52,14 @@ async def create_segment_session(repo_id: str):
 async def lifespan(app: FastAPI):
     yield
 
-# Create the app
+# Create the app. The v3 API is in api_v3.py, and the routes below are v2 and
+# older, which released versions of ITK-SNAP use
 app = FastAPI(lifespan=lifespan)
+app.include_router(api_v3.router)
 
 @app.get("/status")
 def check_status():
-    return {"status": "ok", "version": version("itksnap-dls")}
+    return {"status": "ok", "version": version("itksnap-dls"), "api_versions": [2, 3]}
 
 @app.get("/v2/models")
 async def list_models_v2():
@@ -67,7 +68,11 @@ async def list_models_v2():
     
     Return a JSON object with information about available models and their capabilities.
     """
+    # v2 has no restore route (restore is only in v3), so the listing must not
+    # say that a model supports it, or a client would try to use it
     mlist = get_model_listing()
+    for m in mlist:
+        m.pop("restore_state", None)
     return {"models": mlist}
     
 @app.get("/v2/start_session/{model_id}")
@@ -156,72 +161,6 @@ def encode_result(seg, bbox=None, t_model=None):
     if bbox is not None:
         result["bbox"] = [[int(a), int(b)] for a, b in bbox]
     return result
-
-
-# The prompts sent to restore_state, in the order they were made
-class PointPrompt(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    type: Literal["point"]
-    point: Annotated[list[int], Field(min_length=3, max_length=3)]
-    fg: bool
-
-class VolumePrompt(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    type: Literal["scribble", "lasso"]
-    file: str  # the form field with the volume
-    fg: bool
-
-RestorePrompts = TypeAdapter(list[Annotated[Union[PointPrompt, VolumePrompt], Field(discriminator="type")]])
-
-
-@app.post("/v2/restore_state/{session_id}")
-async def handle_restore_state(session_id: str, request: Request):
-    """
-    Put the session in the state it had after some interactions on the
-    current object, so that a client can undo and redo on the server. The
-    multipart form has the mask after those interactions ("file", encoded like
-    an image), "metadata", and "prompts": a JSON list, in the order they were
-    made, of {"type": "point", "point": [x, y, z], "fg": bool} or
-    {"type": "scribble" | "lasso", "file": <name of a form field with the
-    volume, encoded like an image>, "fg": bool}. With no prompts, the session
-    starts a new object from the mask
-    """
-    seg = session_manager.get_session(session_id)
-    if seg is None:
-       return {"error": "Invalid session"}
-    if not getattr(seg, 'SUPPORTS_RESTORE', False):
-       return {"error": "This model does not support restore_state"}
-
-    form = await request.form()
-    for field in ("file", "metadata", "prompts"):
-        if field not in form:
-            return {"error": f"The form has no {field} field"}
-    try:
-        prompt_list = RestorePrompts.validate_json(form["prompts"])
-    except ValidationError as e:
-        return {"error": f"Invalid prompts: {e.errors(include_url=False)}"}
-
-    try:
-        metadata = form["metadata"]
-        mask = sitk.GetArrayFromImage(read_sitk_image(await form["file"].read(), metadata)) > 0
-        prompts = []
-        for p in prompt_list:
-            if isinstance(p, PointPrompt):
-                prompts.append(("point", p.point, p.fg))
-            else:
-                if p.file not in form:
-                    return {"error": f"The form has no {p.file} field for a {p.type} prompt"}
-                prompts.append((p.type, read_sitk_image(await form[p.file].read(), metadata), p.fg))
-
-        t0 = time.perf_counter()
-        seg.restore_state(mask, prompts)
-        t = time.perf_counter() - t0
-    except ValueError as e:
-        # For example, a mask or a volume that doesn't match the image
-        return {"error": f"Could not restore the state: {e}"}
-
-    print(f'Restored state: {int(mask.sum())} voxels, {len(prompts)} prompts, {t:.3f} s')
-    return { "status": "success", "t_model": t }
 
 
 @app.get("/v2/process_point_interaction/{session_id}")

@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from itksnap_dls import config
+from itksnap_dls.masks import decode_mask, encode_mask
 from itksnap_dls.models.nninteractive import nnInteractiveWrapper
 from itksnap_dls.server import app
 from itksnap_dls.session import session_manager
@@ -34,7 +35,7 @@ def client():
 
 
 def volume(arr_zyx):
-    """Encode a volume like ITK-SNAP does: gzipped float32, x fastest"""
+    """Encode an image like ITK-SNAP does: gzipped float32, x fastest"""
     return gzip.compress(np.asarray(arr_zyx, np.float32).tobytes())
 
 
@@ -43,39 +44,64 @@ def metadata():
 
 
 def mask_of(result):
+    """The mask in a v2 reply: base64 of gzipped int8, one per voxel"""
     raw = gzip.decompress(base64.b64decode(result["result"]))
     return np.frombuffer(raw, np.int8).reshape(DIMS[::-1]) > 0
 
 
-def start(client, model="nnInteractive"):
-    sid = client.get(f"/v2/start_session/{model}").json()["session_id"]
-    img = np.random.default_rng(0).normal(100, 10, DIMS[::-1])
-    r = client.post(f"/v2/upload_raw/{sid}", files={"file": ("i.gz", volume(img))}, data={"metadata": metadata()})
-    assert "error" not in r.json()
+def start(client, model="nnInteractive", dims=DIMS):
+    """Start a v3 session and upload a noise image to it"""
+    r = client.post("/v3/sessions", json={"model": model})
+    assert r.status_code == 200, r.text
+    sid = r.json()["session_id"]
+    img = np.random.default_rng(0).normal(100, 10, dims[::-1])
+    md = json.dumps({"dimensions": dims, "components_per_pixel": 1, "component_type": "float32"})
+    r = client.post(f"/v3/sessions/{sid}/image", files={"file": ("i.gz", volume(img))}, data={"metadata": md})
+    assert r.status_code == 200, r.text
     return sid
 
 
 def point(client, sid, p, fg=True):
-    q = "&".join(f"point={v}" for v in p)
-    return client.get(f"/v2/process_point_interaction/{sid}?{q}&foreground={str(fg).lower()}").json()
+    return client.post(f"/v3/sessions/{sid}/point", json={"point": p, "foreground": fg})
 
 
-def restore(client, sid, mask, prompts, volumes=None):
-    files = {"file": ("m.gz", volume(mask))}
-    for name, v in (volumes or {}).items():
-        files[name] = (f"{name}.gz", volume(v))
-    return client.post(f"/v2/restore_state/{sid}", files=files,
-                       data={"metadata": metadata(), "prompts": json.dumps(prompts)}).json()
+def stroke(client, sid, kind, arr, fg=True):
+    return client.post(f"/v3/sessions/{sid}/{kind}", files={"mask": ("m.gz", encode_mask(arr))},
+                       data={"foreground": str(fg).lower()})
+
+
+def mask3(r, dims=DIMS):
+    """The mask in a v3 reply"""
+    assert r.status_code == 200, r.text
+    return decode_mask(base64.b64decode(r.json()["mask"]), dims[::-1])
+
+
+def restore(client, sid, mask, prompts, masks=None):
+    files = {"mask": ("m.gz", encode_mask(mask))}
+    for name, m in (masks or {}).items():
+        files[name] = (f"{name}.gz", encode_mask(m))
+    return client.post(f"/v3/sessions/{sid}/restore", files=files, data={"prompts": json.dumps(prompts)})
+
+
+def test_status_lists_the_api_versions(client):
+    r = client.get("/status").json()
+    assert r["status"] == "ok" and r["api_versions"] == [2, 3]
 
 
 def test_models_say_which_support_restore(client):
-    models = {m["id"]: m for m in client.get("/v2/models").json()["models"]}
+    models = {m["id"]: m for m in client.get("/v3/models").json()["models"]}
     assert models["nnInteractive"]["restore_state"] is True
     assert models["SAM2"]["restore_state"] is False
 
 
+def test_v2_models_dont_offer_restore(client):
+    # Restore is only in v3, so a v2 client must not be told it can restore
+    for m in client.get("/v2/models").json()["models"]:
+        assert "restore_state" not in m
+
+
 def test_sessions_have_their_own_ids(client):
-    ids = {client.get("/v2/start_session/nnInteractive").json()["session_id"] for _ in range(3)}
+    ids = {client.post("/v3/sessions", json={"model": "nnInteractive"}).json()["session_id"] for _ in range(3)}
     assert len(ids) == 3
 
 
@@ -83,65 +109,152 @@ def test_least_recently_used_sessions_are_ended(client):
     a, b, c = (start(client) for _ in range(3))
     point(client, a, [5, 5, 5])  # a is now used more recently than b
     d = start(client)
-    assert "error" in point(client, b, [5, 5, 5]), "b was the least recently used"
+    r = point(client, b, [5, 5, 5])
+    assert r.status_code == 404 and r.json()["detail"] == "Invalid session", "b was the least recently used"
     for s in (a, c, d):
-        assert "error" not in point(client, s, [5, 5, 5])
+        assert point(client, s, [5, 5, 5]).status_code == 200
 
 
-def test_restore_state_starts_from_the_mask(client):
+def test_ended_sessions_are_gone(client):
     sid = start(client)
-    first = mask_of(point(client, sid, [6, 6, 6]))
+    assert client.delete(f"/v3/sessions/{sid}").status_code == 200
+    assert point(client, sid, [5, 5, 5]).status_code == 404
+    assert client.delete(f"/v3/sessions/{sid}").status_code == 404
+
+
+def test_a_point_gives_a_mask_around_it(client):
+    sid = start(client)
+    m = mask3(point(client, sid, [6, 7, 8]))
+    assert m[8, 7, 6] and m.sum() > 1
+    assert not mask3(point(client, sid, [6, 7, 8], fg=False))[8, 7, 6]
+
+
+def test_2d_models_take_2d_points_and_give_2d_masks(client):
+    dims = [24, 20]
+    sid = start(client, "SAM2", dims)
+    m = mask3(point(client, sid, [6, 7]), dims)
+    assert m.shape == (20, 24) and m[7, 6]
+    assert point(client, sid, [6, 7, 1]).status_code == 400
+
+
+def test_scribbles_and_lassos(client):
+    sid = start(client)
+    s = np.zeros(DIMS[::-1], bool)
+    s[6, 5:15, 5] = True
+    m = mask3(stroke(client, sid, "scribble", s))
+    assert m[s].all() and m.sum() > s.sum(), "the mock dilates scribbles"
+    lasso = np.zeros(DIMS[::-1], bool)
+    lasso[3, 2:6, 2:6] = True
+    m = mask3(stroke(client, sid, "lasso", lasso))
+    assert m[lasso].all()
+    m = mask3(stroke(client, sid, "lasso", lasso, fg=False))
+    assert not m[lasso].any()
+
+
+def test_reset_starts_a_new_object(client):
+    sid = start(client)
+    point(client, sid, [6, 7, 8])
+    assert client.post(f"/v3/sessions/{sid}/reset").status_code == 200
+    m = mask3(point(client, sid, [18, 14, 3]))
+    assert not m[8, 7, 6]
+
+
+def test_request_errors(client):
+    # An unknown model, an interaction before the image, and one the model
+    # can't do
+    assert client.post("/v3/sessions", json={"model": "nothing"}).status_code == 400
+    sid = client.post("/v3/sessions", json={"model": "nnInteractive"}).json()["session_id"]
+    r = point(client, sid, [1, 2, 3])
+    assert r.status_code == 400 and "No image" in r.json()["detail"]
+    sam = start(client, "SAM2", [24, 20])
+    r = stroke(client, sam, "lasso", np.ones((20, 24), bool))
+    assert r.status_code == 400 and "does not support lasso" in r.json()["detail"]
+
+    # A mask that isn't inside the image, and requests that are malformed
+    sid = start(client)
+    r = stroke(client, sid, "lasso", np.ones((DIMS[2] + 1, 2, 2), bool))
+    assert r.status_code == 400 and "not inside the image" in r.json()["detail"]
+    assert client.post(f"/v3/sessions/{sid}/point", json={"point": [1, 2, 3]}).status_code == 422
+    assert client.post(f"/v3/sessions/{sid}/point", json={"point": [1], "foreground": True}).status_code == 422
+
+
+def test_restore_starts_from_the_mask(client):
+    sid = start(client)
+    first = mask3(point(client, sid, [6, 6, 6]))
     assert first.any()
 
     # Restore a different mask: the next point adds to it, not to the first
     other = np.zeros(DIMS[::-1], bool)
     other[2:5, 12:16, 15:20] = True
-    r = restore(client, sid, other, [{"type": "point", "point": [6, 6, 6], "fg": True}])
-    assert r["status"] == "success" and "t_model" in r
-    after = mask_of(point(client, sid, [18, 14, 3]))
+    r = restore(client, sid, other, [{"type": "point", "point": [6, 6, 6], "foreground": True}])
+    assert r.status_code == 200 and "t_model" in r.json()
+    after = mask3(point(client, sid, [18, 14, 3]))
     assert after[other].all(), "the restored mask is kept"
     assert not after[first & ~other].any(), "the earlier result is gone"
 
 
-def test_restore_state_takes_scribbles_and_lassos(client):
+def test_restore_takes_scribbles_and_lassos(client):
     sid = start(client)
-    s = np.zeros(DIMS[::-1])
-    s[6, 5:15, 5] = 1
-    prompts = [{"type": "scribble", "file": "s0", "fg": True}, {"type": "lasso", "file": "s1", "fg": False},
-               {"type": "point", "point": [3, 3, 3], "fg": True}]
+    s = np.zeros(DIMS[::-1], bool)
+    s[6, 5:15, 5] = True
+    prompts = [{"type": "scribble", "mask": "s0", "foreground": True},
+               {"type": "lasso", "mask": "s1", "foreground": False},
+               {"type": "point", "point": [3, 3, 3], "foreground": True}]
     r = restore(client, sid, np.zeros(DIMS[::-1]), prompts, {"s0": s, "s1": s})
-    assert r["status"] == "success"
+    assert r.status_code == 200, r.text
 
 
-def test_restore_state_errors(client):
+def test_restore_errors(client):
     empty = np.zeros(DIMS[::-1])
     sid = start(client, "SAM2")
-    assert "does not support" in restore(client, sid, empty, [])["error"]
-    assert restore(client, "no-such-session", empty, [])["error"] == "Invalid session"
+    r = restore(client, sid, empty, [])
+    assert r.status_code == 400 and "does not support restore" in r.json()["detail"]
+    assert restore(client, "no-such-session", empty, []).status_code == 404
 
 
 @pytest.mark.parametrize("prompts", [
-    [{"type": "box", "fg": True}],                                 # unknown type
-    [{"type": "point", "point": [1, 2, 3]}],                       # no fg
-    [{"type": "point", "point": [1, 2], "fg": True}],              # not three numbers
-    [{"type": "point", "point": [1, 2, 3], "fg": True, "x": 1}],   # an unknown key
-    [{"type": "scribble", "fg": True}],                            # no volume field name
-    {"type": "point", "point": [1, 2, 3], "fg": True},             # not a list
+    [{"type": "box", "foreground": True}],                                    # unknown type
+    [{"type": "point", "point": [1, 2, 3]}],                                  # no foreground
+    [{"type": "point", "point": [1], "foreground": True}],                    # not enough numbers
+    [{"type": "point", "point": [1, 2, 3], "foreground": True, "x": 1}],      # an unknown key
+    [{"type": "scribble", "foreground": True}],                               # no mask field name
+    [{"type": "point", "point": [1, 2, 3], "fg": True}],                      # the v2 name
+    {"type": "point", "point": [1, 2, 3], "foreground": True},                # not a list
 ])
-def test_restore_state_checks_the_prompts(client, prompts):
+def test_restore_checks_the_prompts(client, prompts):
     sid = start(client)
-    assert restore(client, sid, np.zeros(DIMS[::-1]), prompts)["error"].startswith("Invalid prompts")
+    r = restore(client, sid, np.zeros(DIMS[::-1]), prompts)
+    assert r.status_code == 422 and r.json()["detail"].startswith("Invalid prompts")
 
 
-def test_restore_state_checks_the_form(client):
+def test_restore_checks_the_form(client):
     sid = start(client)
     empty = np.zeros(DIMS[::-1])
-    r = restore(client, sid, empty, [{"type": "lasso", "file": "nowhere", "fg": False}])
-    assert r["error"] == "The form has no nowhere field for a lasso prompt"
-    r = client.post(f"/v2/restore_state/{sid}", files={"file": ("m.gz", volume(empty))}, data={"metadata": metadata()}).json()
-    assert r["error"] == "The form has no prompts field"
-    r = restore(client, sid, np.zeros([4, 4, 4]), [])  # data that doesn't fit the dimensions
-    assert r["error"].startswith("Could not restore the state")
+    r = restore(client, sid, empty, [{"type": "lasso", "mask": "nowhere", "foreground": False}])
+    assert r.status_code == 400 and r.json()["detail"] == "The form has no nowhere field for a lasso prompt"
+    r = client.post(f"/v3/sessions/{sid}/restore", files={"mask": ("m.gz", encode_mask(empty))})
+    assert r.status_code == 400 and r.json()["detail"] == "The form has no prompts field"
+    r = restore(client, sid, np.ones([DIMS[2] + 1, 4, 4]), [])  # a mask that doesn't fit the image
+    assert r.status_code == 400 and "not inside the image" in r.json()["detail"]
+
+
+def test_v2_routes_still_work_as_before(client):
+    """Released versions of ITK-SNAP use the v2 and older routes, with masks as
+    whole volumes (gzipped float32 in, base64 gzipped int8 out)"""
+    sid = client.get("/v2/start_session/nnInteractive").json()["session_id"]
+    img = np.random.default_rng(0).normal(100, 10, DIMS[::-1])
+    r = client.post(f"/upload_raw/{sid}", files={"file": ("i.gz", volume(img))}, data={"metadata": metadata()})
+    assert "error" not in r.json()
+    r = client.get(f"/v2/process_point_interaction/{sid}?point=6&point=7&point=8&foreground=true").json()
+    assert r["status"] == "success" and mask_of(r)[8, 7, 6]
+    lasso = np.zeros(DIMS[::-1])
+    lasso[3, 2:6, 2:6] = 1
+    r = client.post(f"/process_lasso_interaction/{sid}?foreground=true",
+                    files={"file": ("l.gz", volume(lasso))}, data={"metadata": metadata()}).json()
+    assert mask_of(r)[lasso > 0].all()
+    assert client.get("/v2/process_point_interaction/nothing?point=1&point=2&point=3").json() == {"error": "Invalid session"}
+    assert client.get(f"/v2/reset_interactions/{sid}").json()["status"] == "success"
+    assert client.get(f"/v2/end_session/{sid}").json()["message"] == "Session ended"
 
 
 def test_insecure_mode_survives_changed_huggingface_internals(monkeypatch, capsys):

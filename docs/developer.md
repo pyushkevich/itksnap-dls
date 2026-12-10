@@ -29,7 +29,9 @@ itksnap-dls/
 ├── itksnap_dls/
 │   ├── __init__.py     # re-exports the FastAPI `app`
 │   ├── __main__.py     # CLI entry point: python -m itksnap_dls
-│   ├── server.py       # the FastAPI app and every route handler
+│   ├── server.py       # the FastAPI app, /status and the v2 and older routes
+│   ├── api_v3.py       # the v3 routes, which ITK-SNAP 4.6.2 and later use
+│   ├── masks.py        # how masks travel in the v3 API (runs within a box)
 │   ├── config.py       # runtime configuration and the Hugging Face download client
 │   ├── segment.py      # the list of models: which wrappers, the listing, making one
 │   ├── session.py      # the in-memory session registry
@@ -48,8 +50,8 @@ itksnap-dls/
 
 There are three pieces, and the separation between them is what makes adding a model easy:
 
-**`server.py` owns HTTP.** It defines routes, decodes and encodes payloads, and looks up
-sessions. It does not know how any particular model works — it only calls the
+**`server.py` and `api_v3.py` own HTTP.** They define routes, decode and encode payloads,
+and look up sessions. It does not know how any particular model works — it only calls the
 `ModelWrapper` interface.
 
 **`models/` owns models.** Each supported model is a package with a `ModelWrapper` subclass
@@ -104,7 +106,7 @@ and disabling certificate verification when `--insecure` was passed.
 ### `models/` and `segment.py` — the models
 
 **`ModelWrapper`** (`models/base.py`) is the interface every model implements. The class attributes declare
-what the model can do, and are what `/v2/models` reports to the client:
+what the model can do, and are what `/v3/models` (and `/v2/models`) report to the client:
 
 | Attribute      | Meaning                                                            |
 | -------------- | ------------------------------------------------------------------ |
@@ -112,7 +114,7 @@ what the model can do, and are what `/v2/models` reports to the client:
 | `DIMENSIONS`   | `2` or `3`                                                          |
 | `CHANNELS`     | Supported channel counts; an empty list means any                  |
 | `INTERACTIONS` | Interaction types supported, e.g. `["point", "box", "scribble", "lasso"]` |
-| `SUPPORTS_RESTORE` | Whether `restore_state` is implemented (reported as `restore_state`) |
+| `SUPPORTS_RESTORE` | Whether `restore_state` is implemented (reported as `restore_state` by `/v3/models` only, since only v3 has the `restore` route) |
 
 The instance methods form the segmentation lifecycle:
 
@@ -128,7 +130,10 @@ The instance methods form the segmentation lifecycle:
 
 `include_interaction` distinguishes a positive prompt (include this region) from a negative
 one (exclude it). The `add_*_interaction` methods return the bounding box of the region that
-changed (numpy order), or `None`.
+changed (numpy order, `[start, end)` for each axis), or `None`.
+
+The server keeps the image it gave to `set_image()` in the wrapper's `image` attribute, so
+that the masks a v3 client sends can be put on the image's grid.
 
 **`restore_state`** lets a client undo and redo on the server. The client keeps the history
 of the object it is working on (the mask after each interaction, and the prompts) and, when
@@ -145,7 +150,7 @@ Two wrappers ship today, each in its own package: **`nnInteractiveWrapper`**
 mock stand-in, a subclass of `MockModelWrapper` with the same ID and capabilities.
 
 In `segment.py`, **`get_model_classes()`** returns the wrappers, or their mocks with
-`--mock-models`. **`get_model_listing()`** builds the `/v2/models` response by reading the class attributes
+`--mock-models`. **`get_model_listing()`** builds the `/v3/models` and `/v2/models` response by reading the class attributes
 of each registered wrapper. **`instantiate_model_wrapper(repo_id, config)`** maps an `ID`
 back to a constructed wrapper.
 
@@ -163,39 +168,78 @@ Two consequences worth knowing:
 - **There are at most a few sessions.** Clients don't always end their sessions (a crash,
   a closed laptop), and each one holds a model on the GPU. So before a session is started,
   `make_room` ends the least recently used ones, keeping at most 3
-  (`ITKSNAP_DLS_MAX_SESSIONS`). A client whose session was ended gets
-  `{"error": "Invalid session"}` and should start a new one.
+  (`ITKSNAP_DLS_MAX_SESSIONS`). A client whose session was ended gets a 404 with
+  `{"detail": "Invalid session"}` (v3) or `{"error": "Invalid session"}` (v2), and should
+  start a new one.
 
-### `server.py` — HTTP layer
+### `server.py` and `api_v3.py` — HTTP layer
 
-Defines `app`, the FastAPI instance re-exported from `__init__.py`.
+`server.py` defines `app`, the FastAPI instance re-exported from `__init__.py`, with
+`/status` and the v2 and older routes. The v3 routes are an `APIRouter` in `api_v3.py`,
+which `server.py` includes.
 
-Every interaction handler follows the same shape, which is worth recognizing before you
+Every v3 interaction handler follows the same shape, which is worth recognizing before you
 add one:
 
-1. Look up the session; return `{"error": "Invalid session"}` if it is unknown.
-2. Decode any uploaded image.
-3. Call the corresponding `ModelWrapper` method.
-4. Threshold the result to a binary `int8` array, gzip it, base64-encode it, and return it
-   as `{"status": "success", "result": <base64>}`, with the time spent in the model
-   (`t_model`) and the region that changed (`bbox`, numpy order) when known. This is
-   `encode_result()`.
+1. Look up the session with `get_session()`, which raises a 404 if it is unknown.
+2. Check that the model supports the interaction, and read any mask onto the grid of the
+   session's image (`read_mask()`). Problems are a 400.
+3. Call the corresponding `ModelWrapper` method (`run_model()`, which reports a
+   `ValueError` from the model as a 400).
+4. Return the session's mask with `result()`: `{"mask": <base64>, "t_model": …,
+   "changed_box": {"index": …, "size": …}}`, the box being in ITK order and only there if
+   the model reports it.
 5. Log timings for the inference and encoding steps.
 
-**Image transfer format.** Images move as gzip-compressed raw `float32` buffers plus a JSON
-`metadata` form field. `read_sitk_image()` decompresses the buffer, reshapes it using
-`metadata["dimensions"]` **reversed** — SimpleITK arrays are indexed as
-`(z, y, x)` while the metadata lists dimensions in `(x, y, z)` order — and builds a vector
-image when `components_per_pixel` is greater than one. Getting this ordering wrong produces
-a transposed image rather than an error, so it is worth being careful here.
+Errors in v3 are HTTP status codes with FastAPI's `{"detail": …}` body: 404 for an unknown
+session, 400 for a request that can't be carried out, 422 for a malformed one. Successful
+requests return 200. The v2 routes report errors as `{"error": …}` with a 200, as released
+ITK-SNAP versions expect.
 
-Results travel the other way as gzip-compressed base64-encoded binary masks.
+**Image transfer format.** Images move as gzip-compressed raw buffers plus a JSON
+`metadata` form field with `dimensions`, `components_per_pixel` and (in v3)
+`component_type`, a numpy type name such as `"float32"` (v2 always reads `float32`). The
+buffer is reshaped using `metadata["dimensions"]` **reversed** — SimpleITK arrays are
+indexed as `(z, y, x)` while the metadata lists dimensions in `(x, y, z)` order — and
+becomes a vector image when `components_per_pixel` is greater than one. Getting this
+ordering wrong produces a transposed image rather than an error, so it is worth being
+careful here.
+
+**Mask transfer format (v3).** Masks, in both directions, are the runs of their voxels
+within their bounding box, rather than whole volumes (`masks.py`). The data is a gzipped
+array of little-endian `uint32`: the box (`x0, y0, z0, sx, sy, sz`, ITK order, in voxels of
+the image), then, for each row of the box (x fastest, then y, then z), the run lengths
+along the row, alternating off and on, starting with an off run that may be 0. The runs of
+a row add up to `sx`. An empty mask is a box of size 0 with no runs, and a 2D mask is a box
+one voxel deep. Masks carry no metadata of their own: the server puts them on the grid of
+the session's image. For a large result (7.5 million voxels in a 512 × 512 × 300 image)
+this is 18 KB, made in 43 ms, where the v2 encoding (base64 of gzipped `int8`, one per
+voxel) is 238 KB and takes 1.4 s.
+
+In v2, masks are sent like images (`float32`, with `metadata`), and results come back as
+base64 of gzipped `int8`, one per voxel.
 
 ## REST API
 
+The v3 API, which ITK-SNAP 4.6.2 and later use:
+
+| Method | Route                                  | Purpose                                          |
+| ------ | -------------------------------------- | ------------------------------------------------ |
+| GET    | `/status`                              | Health check; returns the package version and `api_versions` |
+| GET    | `/v3/models`                           | List available models and their capabilities     |
+| POST   | `/v3/sessions`                         | Start a session: JSON `{"model": <id>}`, returns `{"session_id": …}` |
+| DELETE | `/v3/sessions/{session_id}`            | End the session and free its memory              |
+| POST   | `/v3/sessions/{session_id}/image`      | Upload the image to segment: multipart `file` + `metadata` |
+| POST   | `/v3/sessions/{session_id}/point`      | A click: JSON `{"point": [x, y, z], "foreground": bool}` (`[x, y]` for a 2D model) |
+| POST   | `/v3/sessions/{session_id}/scribble`   | A scribble: multipart `mask` + `foreground`      |
+| POST   | `/v3/sessions/{session_id}/lasso`      | A lasso: multipart `mask` + `foreground`         |
+| POST   | `/v3/sessions/{session_id}/reset`      | Clear prompts, keep the image                    |
+| POST   | `/v3/sessions/{session_id}/restore`    | Put the session back to an earlier state: multipart `mask` and `prompts` (JSON list of `{"type": "point", "point": [x, y, z], "foreground": …}` or `{"type": "scribble" \| "lasso", "mask": <form field>, "foreground": …}`) |
+
+The v2 and older routes, which released versions of ITK-SNAP use:
+
 | Method | Route                                         | Purpose                                          |
 | ------ | --------------------------------------------- | ------------------------------------------------ |
-| GET    | `/status`                                     | Health check; returns the package version        |
 | GET    | `/v2/models`                                  | List available models and their capabilities     |
 | GET    | `/v2/start_session/{model_id}`                | Start a session with a named model               |
 | GET    | `/start_session`                              | Legacy: start a session with nnInteractive       |
@@ -205,13 +249,12 @@ Results travel the other way as gzip-compressed base64-encoded binary masks.
 | POST   | `/process_scribble_interaction/{session_id}`  | Apply a scribble mask                            |
 | POST   | `/process_lasso_interaction/{session_id}`     | Apply a lasso mask                               |
 | GET    | `/v2/reset_interactions/{session_id}`         | Clear prompts, keep the image                    |
-| POST   | `/v2/restore_state/{session_id}`              | Put the session back to an earlier state: `file` (the mask, encoded like an image), `metadata`, and `prompts` (JSON list of `{"type": "point", "point": [x, y, z], "fg": …}` or `{"type": "scribble" \| "lasso", "file": <form field>, "fg": …}`) |
 | GET    | `/v2/end_session/{session_id}`                | End the session and free its memory              |
 
 FastAPI serves interactive documentation for all of this at `http://<host>:<port>/docs` —
 the fastest way to try a route by hand.
 
-**The unprefixed routes are a compatibility surface, not duplicates to clean up.**
+**The v2 and unprefixed routes are a compatibility surface, not duplicates to clean up.**
 Released versions of ITK-SNAP call them. Several are registered by stacking two decorators
 on one handler, so the `/v2` and legacy paths stay in step automatically. Removing them
 breaks installed clients.
@@ -284,17 +327,18 @@ already pulls in PyTorch and is large.
 **4. Add a test**, with an `integration_<model>` marker registered in `pyproject.toml` if
 it needs real weights.
 
-No change to `server.py` is required: routes dispatch through `ModelWrapper`, and
-`/v2/models` picks up the new entry from the class attributes.
+No change to `server.py` or `api_v3.py` is required: routes dispatch through
+`ModelWrapper`, and `/v3/models` picks up the new entry from the class attributes.
 
 ## Adding an endpoint
 
-Add the handler to `server.py`, following the shape described above. For a new interaction
+Add the handler to `api_v3.py`, following the shape described above. For a new interaction
 type, also add the corresponding method to `ModelWrapper` and to every wrapper that
 declares support for it, and list the type in that wrapper's `INTERACTIONS`.
 
-Prefix genuinely new routes with `/v2/`. Do not change the meaning of an existing route —
-add a new one and let old clients keep using the old path.
+New routes go in the v3 router. Do not change the meaning of an existing route — add a new
+one and let old clients keep using the old path. A change to the format of existing routes
+is a new API version, with its own prefix, listed in `/status`'s `api_versions`.
 
 ## Conventions
 
@@ -303,8 +347,9 @@ add a new one and let old clients keep using the old path.
   the capability probably belongs on `ModelWrapper` instead.
 - **Configuration flows through `global_config`,** populated once at startup. Wrappers take
   it as a defaulted constructor argument, which keeps them testable with a custom config.
-- **Return errors as JSON,** matching the existing `{"error": ...}` shape, so the ITK-SNAP
-  client can present them.
+- **Report errors with HTTP status codes** in v3, by raising `HTTPException` with a
+  message in `detail`, which the ITK-SNAP client shows. The v2 routes keep their
+  `{"error": ...}` replies.
 - **Log timings** around inference and encoding. The existing handlers do this, and it is
   what makes remote performance problems diagnosable.
 
