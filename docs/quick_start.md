@@ -101,6 +101,8 @@ python -m itksnap_dls
 
 The first time you run this command, [nnInteractive](https://github.com/MIC-DKFZ/nnInteractive) models will be downloaded. After downloading the models, a list of URLs for the ITK-SNAP DLS service will be provided. 
 
+Since version 0.1.8, the server uses the nnInteractive v2.0 model. To use the earlier model, run `python -m itksnap_dls --nninteractive-model nnInteractive_v1.0`.
+
 ```
 $ python -m itksnap_dls 
 ***************** ITK-SNAP Deep Learning Extensions Server ******************

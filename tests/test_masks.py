@@ -4,7 +4,7 @@ import gzip
 import numpy as np
 import pytest
 
-from itksnap_dls.masks import decode_mask, encode_mask
+from itksnap_dls.masks import BoxMask, decode_mask, decode_mask_box, encode_mask
 
 
 def words(data):
@@ -44,6 +44,31 @@ def test_random_masks_come_back_the_same(seed):
 def test_full_and_single_voxel_masks_come_back_the_same():
     for m in (np.ones((3, 4, 5), bool), np.pad(np.ones((1, 1, 1), bool), 2)):
         assert (decode_mask(encode_mask(m), m.shape) == m).all()
+
+
+def test_a_decoded_box_is_only_as_big_as_the_mask():
+    m = np.zeros((40, 50, 60), bool)  # z, y, x
+    m[7, 10:13, 20:25] = True
+    m[7, 11, 22] = False
+    b = decode_mask_box(encode_mask(m), m.shape)
+    assert b.box.shape == (1, 3, 5) and b.index == (7, 10, 20) and b.shape == m.shape
+    assert b.bounds == [[7, 8], [10, 13], [20, 25]]
+    assert not b.empty and (b.to_array() == m).all()
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_boxes_from_arrays_and_from_encoded_masks_agree(seed):
+    rng = np.random.default_rng(seed)
+    shape = tuple(rng.integers(1, 12, int(rng.choice([2, 3]))))
+    m = rng.random(shape) < rng.choice([0.02, 0.3])
+    a, b = BoxMask.from_array(m.astype(np.float32)), decode_mask_box(encode_mask(m), shape)
+    assert a.index == b.index and a.box.shape == b.box.shape and (a.box == b.box).all()
+    assert (a.to_array() == m).all()
+
+
+def test_an_empty_box_has_no_voxels():
+    for b in (BoxMask.from_array(np.zeros((3, 4, 5))), decode_mask_box(encode_mask(np.zeros((3, 4, 5))), (3, 4, 5))):
+        assert b.empty and b.box.shape == (0, 0, 0) and not b.to_array().any()
 
 
 def test_2d_masks_have_a_box_one_voxel_deep():

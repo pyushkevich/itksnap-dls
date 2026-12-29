@@ -18,7 +18,21 @@ class SAM2Wrapper(ModelWrapper):
     CHANNELS = [1,3]
     INTERACTIONS = [ "point" ]
     ID = "SAM2"
-    
+
+    # Model information card
+    NAME = "SAM 2"
+    URL = "https://github.com/facebookresearch/sam2"
+    CITATION = ("Ravi, N., Gabeur, V., Hu, Y.-T., Hu, R., Ryali, C., Ma, T., Khedr, H., Rädle, R., Rolland, C., "
+                "Gustafson, L., Mintun, E., Pan, J., Alwala, K. V., Carion, N., Wu, C.-Y., Girshick, R., "
+                "Dollár, P., & Feichtenhofer, C. (2024). SAM 2: Segment Anything in Images and Videos. "
+                "https://arxiv.org/abs/2408.00714")
+    LICENSE = "Apache-2.0"
+
+    @classmethod
+    def version(cls, config: SegmentServerConfig = global_config) -> str:
+        # The repository is named like facebook/sam2.1-hiera-large
+        return cls.HF_REPO_ID.split("/")[-1].removeprefix("sam")
+
     def __init__(self, config: SegmentServerConfig = global_config):
         super().__init__()
         self.config = config
@@ -116,3 +130,8 @@ class SAM2MockWrapper(MockModelWrapper):
     DIMENSIONS = SAM2Wrapper.DIMENSIONS
     CHANNELS = SAM2Wrapper.CHANNELS
     INTERACTIONS = SAM2Wrapper.INTERACTIONS
+    NAME = SAM2Wrapper.NAME
+    URL = SAM2Wrapper.URL
+    CITATION = SAM2Wrapper.CITATION
+    LICENSE = SAM2Wrapper.LICENSE
+    version = SAM2Wrapper.version
