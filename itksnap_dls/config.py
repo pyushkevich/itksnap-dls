@@ -9,6 +9,9 @@ class SegmentServerConfig:
     https_verify = True
     https_enabled = True
     mock_models = False
+    # The nnInteractive weights to use: a folder of MIC-DKFZ/nnInteractive on
+    # Hugging Face (e.g., "nnInteractive_v1.0"), None for the default
+    nninteractive_model: str = None
 
 # Global config
 global_config = SegmentServerConfig()

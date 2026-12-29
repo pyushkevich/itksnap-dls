@@ -63,11 +63,53 @@ def encode_mask(arr) -> bytes:
     return gzip.compress(np.concatenate([header, runs]).astype("<u4").tobytes(), compresslevel=6)
 
 
-def decode_mask(data: bytes, shape) -> np.ndarray:
+class BoxMask:
     """
-    Decode a mask onto an image of a given shape, in numpy order (z, y, x) or
-    (y, x). Returns a boolean array of that shape. Raises ValueError if the data
-    is not a valid mask for the image
+    A mask kept as the voxels of its bounding box, so that a small scribble on
+    a big image stays small. All in numpy order, (z, y, x) or (y, x): box is a
+    boolean array, index is where its first voxel is in the image, and shape
+    is the shape of the image. An empty mask has a box with no voxels
+    """
+    def __init__(self, box: np.ndarray, index, shape):
+        self.box = box
+        self.index = tuple(int(i) for i in index)
+        self.shape = tuple(int(n) for n in shape)
+
+    @classmethod
+    def from_array(cls, arr) -> "BoxMask":
+        """The mask of the nonzero voxels of an array the size of the image"""
+        a = np.asarray(arr) != 0
+        lo, hi = [], []
+        for axis in range(a.ndim):
+            others = tuple(i for i in range(a.ndim) if i != axis)
+            on = np.flatnonzero(a.any(axis=others))
+            if len(on) == 0:
+                return cls(np.zeros((0,) * a.ndim, bool), (0,) * a.ndim, a.shape)
+            lo.append(on[0])
+            hi.append(on[-1] + 1)
+        return cls(a[tuple(slice(l, h) for l, h in zip(lo, hi))], lo, a.shape)
+
+    @property
+    def empty(self) -> bool:
+        return self.box.size == 0
+
+    @property
+    def bounds(self) -> list[list[int]]:
+        """[start, end) of the box along each axis"""
+        return [[i, i + n] for i, n in zip(self.index, self.box.shape)]
+
+    def to_array(self) -> np.ndarray:
+        """The mask as a boolean array the size of the image"""
+        out = np.zeros(self.shape, bool)
+        out[tuple(slice(a, b) for a, b in self.bounds)] = self.box
+        return out
+
+
+def decode_mask_box(data: bytes, shape) -> BoxMask:
+    """
+    Decode a mask for an image of a given shape, in numpy order (z, y, x) or
+    (y, x), without making an array the size of the image. Raises ValueError
+    if the data is not a valid mask for the image
     """
     try:
         v = np.frombuffer(gzip.decompress(data), "<u4").astype(np.int64)
@@ -77,8 +119,8 @@ def decode_mask(data: bytes, shape) -> np.ndarray:
         raise ValueError("The mask is too short to have a box")
 
     shape = tuple(shape)
-    shape3 = (1,) + shape if len(shape) == 2 else shape
-    out = np.zeros(shape3, bool)
+    ndim = len(shape)
+    shape3 = (1,) + shape if ndim == 2 else shape
     x0, y0, z0, sx, sy, sz = v[:HEADER]
     runs = v[HEADER:]
 
@@ -86,7 +128,7 @@ def decode_mask(data: bytes, shape) -> np.ndarray:
     if sx == 0 or sy == 0 or sz == 0:
         if sx or sy or sz or len(runs):
             raise ValueError("An empty mask must have a box of size 0, 0, 0 and no runs")
-        return out.reshape(shape)
+        return BoxMask(np.zeros((0,) * ndim, bool), (0,) * ndim, shape)
 
     if z0 + sz > shape3[0] or y0 + sy > shape3[1] or x0 + sx > shape3[2]:
         raise ValueError(f"The mask's box (index {[x0, y0, z0]}, size {[sx, sy, sz]}) "
@@ -107,5 +149,15 @@ def decode_mask(data: bytes, shape) -> np.ndarray:
     first_index = np.maximum.accumulate(np.where(first, np.arange(len(runs)), 0))
     on = (np.arange(len(runs)) - first_index) % 2 == 1
     box = np.repeat(on, runs).reshape(sz, sy, sx)
-    out[z0:z0 + sz, y0:y0 + sy, x0:x0 + sx] = box
-    return out.reshape(shape)
+    if ndim == 2:
+        return BoxMask(box[0], (y0, x0), shape)
+    return BoxMask(box, (z0, y0, x0), shape)
+
+
+def decode_mask(data: bytes, shape) -> np.ndarray:
+    """
+    Decode a mask onto an image of a given shape, in numpy order (z, y, x) or
+    (y, x). Returns a boolean array of that shape. Raises ValueError if the data
+    is not a valid mask for the image
+    """
+    return decode_mask_box(data, shape).to_array()

@@ -76,6 +76,7 @@ addresses, and starts Uvicorn.
 | `--port`, `-p`         | `8911`                             | TCP port                                              |
 | `--host`, `-H`         | `0.0.0.0`                          | Bind address                                          |
 | `--models-path`, `-m`  | Hugging Face default               | Directory for the model cache                         |
+| `--nninteractive-model` | `nnInteractive_v2.0`              | nnInteractive weights to use, e.g. `nnInteractive_v1.0` |
 | `--device`             | `cuda` if available, else `cpu`    | Torch device: `cpu`, `cuda`, or `mps`                 |
 | `-k`, `--insecure`     | off                                | Skip HTTPS certificate verification                   |
 | `--no-network`         | off                                | Do not contact external networks to download models   |
@@ -95,7 +96,7 @@ without a GPU.
 ### `config.py` — configuration
 
 **`SegmentServerConfig`** holds runtime settings — `hf_models_path`, `device`,
-`n_cpu_threads`, `https_verify`, `https_enabled`. A single module-level instance,
+`n_cpu_threads`, `https_verify`, `https_enabled`, `mock_models`, `nninteractive_model`. A single module-level instance,
 `global_config`, is populated by `__main__.py` at startup and used as the default argument
 to every wrapper constructor.
 
@@ -116,14 +117,22 @@ what the model can do, and are what `/v3/models` (and `/v2/models`) report to th
 | `INTERACTIONS` | Interaction types supported, e.g. `["point", "box", "scribble", "lasso"]` |
 | `SUPPORTS_RESTORE` | Whether `restore_state` is implemented (reported as `restore_state` by `/v3/models` only, since only v3 has the `restore` route) |
 
+A model also has an **information card**, which `/v3/models` sends as `"info"` so that a
+client can show the user what they are working with: `{"name": …, "version": …, "url": …,
+"citation": …, "license": …}`. It comes from the class attributes `NAME` (the `ID` if not
+set), `URL`, `CITATION` and `LICENSE` (of the weights), and from the class method
+`version(config)`, which says which version sessions will use (for nnInteractive, the
+weights: `v2.0`). What is not known is left out, so clients must treat every field, and
+`"info"` itself, as optional. `/v2/models` does not have it.
+
 The instance methods form the segmentation lifecycle:
 
 | Method                                              | Purpose                                      |
 | --------------------------------------------------- | -------------------------------------------- |
 | `set_image(sitk_image)`                             | Load the image and prepare inference state   |
 | `add_point_interaction(index_itk, include_interaction)` | Apply a click                             |
-| `add_scribble_interaction(sitk_image, include_interaction)` | Apply a scribble mask                 |
-| `add_lasso_interaction(sitk_image, include_interaction)`    | Apply a lasso mask                    |
+| `add_scribble_interaction(mask, include_interaction)` | Apply a scribble, given as a `BoxMask`      |
+| `add_lasso_interaction(mask, include_interaction)`    | Apply a lasso, given as a `BoxMask`         |
 | `reset_interactions()`                              | Clear prompts, keep the loaded image         |
 | `restore_state(mask_arr, prompts)`                  | Put the session back to an earlier state of the current object (see below) |
 | `get_result()`                                      | Return the current mask as a SimpleITK image |
@@ -132,8 +141,19 @@ The instance methods form the segmentation lifecycle:
 one (exclude it). The `add_*_interaction` methods return the bounding box of the region that
 changed (numpy order, `[start, end)` for each axis), or `None`.
 
+Scribbles and lassos come as a **`BoxMask`** (`masks.py`): the voxels of the mask's bounding
+box (`box`), where the box is in the image (`index`, `bounds`), and the shape of the image,
+all in numpy order. A scribble is tiny next to the image, so nothing the size of the image
+is made for it: `nnInteractiveWrapper` hands the box to nnInteractive with
+`interaction_bbox`. A model that needs the whole mask calls `to_array()`.
+
 The server keeps the image it gave to `set_image()` in the wrapper's `image` attribute, so
-that the masks a v3 client sends can be put on the image's grid.
+that the masks a v3 client sends can be checked against the image's size.
+
+**nnInteractive weights.** `nnInteractiveWrapper` downloads one model folder of
+`MIC-DKFZ/nnInteractive` from Hugging Face: `HF_MODEL_NAME` (`nnInteractive_v2.0`), or the
+one named with `--nninteractive-model`. The model ID that clients see is `nnInteractive`
+either way.
 
 **`restore_state`** lets a client undo and redo on the server. The client keeps the history
 of the object it is working on (the mask after each interaction, and the prompts) and, when
@@ -182,8 +202,8 @@ Every v3 interaction handler follows the same shape, which is worth recognizing 
 add one:
 
 1. Look up the session with `get_session()`, which raises a 404 if it is unknown.
-2. Check that the model supports the interaction, and read any mask onto the grid of the
-   session's image (`read_mask()`). Problems are a 400.
+2. Check that the model supports the interaction, and read any mask as a `BoxMask`
+   inside the session's image (`read_mask()`). Problems are a 400.
 3. Call the corresponding `ModelWrapper` method (`run_model()`, which reports a
    `ValueError` from the model as a 400).
 4. Return the session's mask with `result()`: `{"mask": <base64>, "t_model": …,

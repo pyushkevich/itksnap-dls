@@ -3,6 +3,7 @@ import numpy as np
 import SimpleITK as sitk
 
 from ..config import SegmentServerConfig, global_config
+from ..masks import BoxMask
 
 
 class ModelWrapper:
@@ -21,6 +22,29 @@ class ModelWrapper:
     # Whether the model's state can be restored (restore_state), so that a
     # client can undo and redo interactions on the server
     SUPPORTS_RESTORE: bool = False
+
+    # What to tell the user about the model (see info()): its name, where to
+    # read about it, how to cite it, and the license of its weights. None
+    # means not known
+    NAME: str = None
+    URL: str = None
+    CITATION: str = None
+    LICENSE: str = None
+
+    @classmethod
+    def version(cls, config: SegmentServerConfig = global_config) -> str:
+        """The version of the model that sessions will use, or None"""
+        return None
+
+    @classmethod
+    def info(cls, config: SegmentServerConfig = global_config) -> dict:
+        """
+        The model's information card, which /v3/models sends for clients to
+        show to the user. Only what is known is there
+        """
+        card = {"name": cls.NAME or cls.ID, "version": cls.version(config), "url": cls.URL,
+                "citation": cls.CITATION, "license": cls.LICENSE}
+        return {k: v for k, v in card.items() if v is not None}
 
     def __init__(self):
         # The image the session works on, as the client sent it. The server
@@ -53,11 +77,10 @@ class MockModelWrapper(ModelWrapper):
         else:
             self.mask[region] = 0
 
-    def _get_interaction_array(self, sitk_image):
-        arr = sitk.GetArrayFromImage(sitk_image) > 0
-        if arr.shape != self.mask.shape:
-            raise ValueError(f"Interaction image shape {arr.shape} does not match image shape {self.mask.shape}")
-        return arr
+    def _get_interaction_array(self, mask: BoxMask):
+        if mask.shape != self.mask.shape:
+            raise ValueError(f"Interaction image shape {mask.shape} does not match image shape {self.mask.shape}")
+        return mask.to_array()
 
     def add_point_interaction(self, index_itk, include_interaction):
         # Paint a ball within the bounding box of the point, in numpy index order
@@ -71,14 +94,14 @@ class MockModelWrapper(ModelWrapper):
         ball = sum((g - c) ** 2 for g, c in zip(grid, center)) <= self.POINT_RADIUS ** 2
         self.mask[box][ball] = 1 if include_interaction else 0
 
-    def add_scribble_interaction(self, sitk_image, include_interaction):
-        arr = self._get_interaction_array(sitk_image)
+    def add_scribble_interaction(self, mask: BoxMask, include_interaction):
+        arr = self._get_interaction_array(mask)
         dilated = sitk.BinaryDilate(sitk.GetImageFromArray(arr.astype(np.uint8)),
                                     [self.SCRIBBLE_RADIUS] * arr.ndim)
         self._apply(sitk.GetArrayFromImage(dilated) > 0, include_interaction)
 
-    def add_lasso_interaction(self, sitk_image, include_interaction):
-        self._apply(self._get_interaction_array(sitk_image), include_interaction)
+    def add_lasso_interaction(self, mask: BoxMask, include_interaction):
+        self._apply(self._get_interaction_array(mask), include_interaction)
 
     def reset_interactions(self):
         self.mask[:] = 0

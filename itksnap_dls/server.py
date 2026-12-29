@@ -6,6 +6,7 @@ from importlib.metadata import version
 from .session import session_manager, PREPARED_SESSION_ID
 from .segment import get_model_listing, instantiate_model_wrapper
 from .models.nninteractive import nnInteractiveWrapper
+from .masks import BoxMask
 import SimpleITK as sitk
 import base64
 import numpy as np
@@ -69,10 +70,12 @@ async def list_models_v2():
     Return a JSON object with information about available models and their capabilities.
     """
     # v2 has no restore route (restore is only in v3), so the listing must not
-    # say that a model supports it, or a client would try to use it
+    # say that a model supports it, or a client would try to use it. The
+    # information cards are in v3 only as well
     mlist = get_model_listing()
     for m in mlist:
         m.pop("restore_state", None)
+        m.pop("info", None)
     return {"models": mlist}
     
 @app.get("/v2/start_session/{model_id}")
@@ -120,6 +123,11 @@ def read_sitk_image(contents, metadata):
     
     return sitk_image
     
+def read_box_mask(sitk_image) -> BoxMask:
+    """The scribble or lasso in an image that a v2 client sent, as the models take it"""
+    return BoxMask.from_array(sitk.GetArrayViewFromImage(sitk_image))
+
+
 @app.post("/v2/upload_raw/{session_id}")    
 @app.post("/upload_raw/{session_id}")
 async def upload_raw(session_id: str, file: UploadFile = File(...), metadata: str = Form(...)):
@@ -206,7 +214,7 @@ async def handle_scribble_interaction(session_id: str,
 
     # Handle the interaction
     t0 = time.perf_counter()
-    bbox = seg.add_scribble_interaction(sitk_image, include_interaction=foreground)
+    bbox = seg.add_scribble_interaction(read_box_mask(sitk_image), include_interaction=foreground)
     t1 = time.perf_counter()
     print(f'handle_scribble_interaction: t[model] = {t1-t0:.6f}')
     return encode_result(seg, bbox, t1 - t0)
@@ -228,7 +236,7 @@ async def handle_lasso_interaction(session_id: str,
 
     # Handle the interaction
     t0 = time.perf_counter()
-    bbox = seg.add_lasso_interaction(sitk_image, include_interaction=foreground)
+    bbox = seg.add_lasso_interaction(read_box_mask(sitk_image), include_interaction=foreground)
     t1 = time.perf_counter()
     print(f'handle_lasso_interaction: t[model] = {t1-t0:.6f}')
     return encode_result(seg, bbox, t1 - t0)

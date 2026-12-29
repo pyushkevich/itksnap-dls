@@ -3,9 +3,11 @@ Tests of the server with the mock models (no GPU or model download needed):
 
     pip install -e .[test] && pytest
 
-The last test checks, with the real nnInteractive model, that restore_state
-puts a session back exactly where it was. It needs a GPU and downloads the
-model, so it only runs with ITKSNAP_DLS_TEST_REAL=1.
+The last tests use the real nnInteractive model: restore_state must put a
+session back exactly where it was, and scribbles and lassos sent as boxes must
+give what whole masks give. They download the model and are slow without a GPU,
+so they only run with ITKSNAP_DLS_TEST_REAL=1 (ITKSNAP_DLS_TEST_MODEL picks the
+model, e.g., nnInteractive_v1.0).
 """
 import base64
 import gzip
@@ -17,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from itksnap_dls import config
-from itksnap_dls.masks import decode_mask, encode_mask
+from itksnap_dls.masks import BoxMask, decode_mask, encode_mask
 from itksnap_dls.models.nninteractive import nnInteractiveWrapper
 from itksnap_dls.server import app
 from itksnap_dls.session import session_manager
@@ -97,7 +99,29 @@ def test_models_say_which_support_restore(client):
 def test_v2_models_dont_offer_restore(client):
     # Restore is only in v3, so a v2 client must not be told it can restore
     for m in client.get("/v2/models").json()["models"]:
-        assert "restore_state" not in m
+        assert "restore_state" not in m and "info" not in m
+
+
+def test_models_come_with_an_information_card(client, monkeypatch):
+    def cards():
+        return {m["id"]: m["info"] for m in client.get("/v3/models").json()["models"]}
+    nni, sam = cards()["nnInteractive"], cards()["SAM2"]
+    assert set(nni) == set(sam) == {"name", "version", "url", "citation", "license"}
+    assert nni["name"] == "nnInteractive" and nni["version"] == "v2.0" and nni["license"] == "CC BY-NC-SA 4.0"
+    assert nni["url"].startswith("https://") and "arxiv.org/abs/2503.08373" in nni["citation"]
+    assert sam["name"] == "SAM 2" and sam["version"] == "2.1-hiera-large"
+    # The version is that of the weights the server was told to use
+    monkeypatch.setattr(config.global_config, "nninteractive_model", "nnInteractive_v1.0")
+    assert cards()["nnInteractive"]["version"] == "v1.0"
+
+
+def test_a_card_only_has_what_is_known():
+    from itksnap_dls.models.base import ModelWrapper
+
+    class Bare(ModelWrapper):
+        ID = "Bare"
+
+    assert Bare.info() == {"name": "Bare"}
 
 
 def test_sessions_have_their_own_ids(client):
@@ -273,20 +297,71 @@ def test_insecure_mode_survives_changed_huggingface_internals(monkeypatch, capsy
     assert "can't be turned off" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(os.environ.get("ITKSNAP_DLS_TEST_REAL") != "1", reason="needs ITKSNAP_DLS_TEST_REAL=1, a GPU and the model")
-def test_restore_state_is_exact_with_the_real_model():
+class FakeNNInteractiveSession:
+    """Keeps what the wrapper gives to nnInteractive"""
+    def __init__(self):
+        self.calls = []
+
+    def add_scribble_interaction(self, image, **kwargs):
+        self.calls.append(("scribble", image, kwargs))
+
+    def add_lasso_interaction(self, image, **kwargs):
+        self.calls.append(("lasso", image, kwargs))
+
+
+def test_nninteractive_gets_scribbles_and_lassos_as_boxes():
+    import torch
+    seg = nnInteractiveWrapper.__new__(nnInteractiveWrapper)
+    seg.session = FakeNNInteractiveSession()
+    seg.target_tensor = torch.zeros((12, 20, 24), dtype=torch.uint8)
+    m = np.zeros((12, 20, 24), bool)
+    m[3, 2:6, 7:9] = True
+    seg.add_scribble_interaction(BoxMask.from_array(m), True)
+    seg.add_lasso_interaction(BoxMask.from_array(m), False, run_prediction=False)
+    seg.add_scribble_interaction(BoxMask.from_array(np.zeros_like(m)), True)
+    (k1, a1, kw1), (k2, a2, kw2), (k3, a3, kw3) = seg.session.calls
+    assert (k1, k2) == ("scribble", "lasso")
+    assert a1.shape == (1, 4, 2) and a1.dtype == np.uint8 and a1.all()
+    assert kw1 == {"include_interaction": True, "run_prediction": True, "interaction_bbox": [[3, 4], [2, 6], [7, 9]]}
+    assert kw2 == {"include_interaction": False, "run_prediction": False, "interaction_bbox": [[3, 4], [2, 6], [7, 9]]}
+    # An empty mask is still a prompt, with a box of one voxel that is off
+    assert a3.shape == (1, 1, 1) and not a3.any() and kw3["interaction_bbox"] == [[0, 1]] * 3
+    with pytest.raises(ValueError, match="does not match image shape"):
+        seg.add_lasso_interaction(BoxMask.from_array(np.ones((2, 2, 2))), True)
+
+
+def test_the_server_can_be_told_which_nninteractive_model_to_use(monkeypatch):
+    from itksnap_dls.__main__ import get_args
+    monkeypatch.setattr("sys.argv", ["itksnap_dls"])
+    assert get_args().nninteractive_model is None and nnInteractiveWrapper.HF_MODEL_NAME == "nnInteractive_v2.0"
+    monkeypatch.setattr("sys.argv", ["itksnap_dls", "--nninteractive-model", "nnInteractive_v1.0"])
+    assert get_args().nninteractive_model == "nnInteractive_v1.0"
+
+
+real_model = pytest.mark.skipif(os.environ.get("ITKSNAP_DLS_TEST_REAL") != "1",
+                                reason="needs ITKSNAP_DLS_TEST_REAL=1 and the model (slow without a GPU)")
+
+
+def real_model_image():
+    """Use the real model, and make an image of three bright balls in noise"""
     import SimpleITK as sitk
     import torch
     config.global_config.mock_models = False
     config.global_config.device = "cuda" if torch.cuda.is_available() else "cpu"
     config.global_config.hf_models_path = os.environ.get("ITKSNAP_DLS_MODELS_PATH")
+    config.global_config.nninteractive_model = os.environ.get("ITKSNAP_DLS_TEST_MODEL")
 
-    # Three bright balls in noise
     zz, yy, xx = np.mgrid[:48, :96, :96]
     img = np.random.default_rng(1).normal(100, 10, zz.shape).astype(np.float32)
     for c, r in [((24, 30, 30), 8), ((20, 60, 40), 6), ((28, 50, 70), 9)]:
         img[(zz - c[0]) ** 2 + (yy - c[1]) ** 2 + (xx - c[2]) ** 2 <= r * r] += 120
-    sitk_img = sitk.GetImageFromArray(img)
+    return sitk.GetImageFromArray(img)
+
+
+@real_model
+def test_restore_state_is_exact_with_the_real_model():
+    import SimpleITK as sitk
+    sitk_img = real_model_image()
     prompts = [([30, 30, 24], True), ([40, 60, 20], True), ([36, 30, 24], False), ([70, 50, 28], True)]
 
     def run(seg, ps):
@@ -306,3 +381,40 @@ def test_restore_state_is_exact_with_the_real_model():
     b.restore_state(original[2], [("point", p, fg) for p, fg in prompts[:3]])
     again = run(b, prompts[3:])[0]
     assert (again == original[3]).all()
+
+
+@real_model
+def test_boxes_give_what_whole_masks_give_with_the_real_model():
+    import SimpleITK as sitk
+    sitk_img = real_model_image()
+
+    # A scribble across the first ball, a lasso around the second, and a
+    # scribble that takes a bit of the first ball away
+    shape = sitk.GetArrayViewFromImage(sitk_img).shape
+    scribble, lasso, erase = (np.zeros(shape, np.uint8) for _ in range(3))
+    scribble[24, 30, 25:36] = 1
+    lasso[20, 55:66, 35:46] = 1
+    erase[24, 26:35, 36] = 1
+    prompts = [("scribble", scribble, True), ("lasso", lasso, True), ("scribble", erase, False)]
+
+    def run(add):
+        seg = nnInteractiveWrapper()
+        seg.set_image(sitk_img)
+        out = []
+        for kind, m, fg in prompts:
+            add(seg, kind, m, fg)
+            out.append(sitk.GetArrayFromImage(seg.get_result()) > 0)
+        return out
+
+    def add_box(seg, kind, m, fg):
+        f = seg.add_scribble_interaction if kind == "scribble" else seg.add_lasso_interaction
+        f(BoxMask.from_array(m), fg)
+
+    def add_whole(seg, kind, m, fg):
+        f = seg.session.add_scribble_interaction if kind == "scribble" else seg.session.add_lasso_interaction
+        f(m, include_interaction=fg)
+
+    boxes, whole = run(add_box), run(add_whole)
+    assert boxes[0].any() and (boxes[1] != boxes[0]).any() and (boxes[2] != boxes[1]).any()
+    for a, b in zip(boxes, whole):
+        assert (a == b).all()

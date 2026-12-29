@@ -23,7 +23,8 @@ def get_model_listing():
             "channels": model.CHANNELS,
             "dimensions": model.DIMENSIONS,
             "interactions": model.INTERACTIONS,
-            "restore_state": model.SUPPORTS_RESTORE
+            "restore_state": model.SUPPORTS_RESTORE,
+            "info": model.info()
         }
         model_list.append(model_info)   
     return model_list

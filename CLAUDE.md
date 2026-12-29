@@ -25,6 +25,7 @@ python -m itksnap_dls -k          # skip HTTPS cert verification (needed on many
 python -m itksnap_dls --no-network  # don't attempt to download models from HuggingFace
 python -m itksnap_dls --setup-only  # download models then exit (no server)
 python -m itksnap_dls --mock-models  # fast CPU stand-ins instead of real models (for testing)
+python -m itksnap_dls --nninteractive-model nnInteractive_v1.0  # earlier nnInteractive weights (default: nnInteractive_v2.0)
 python -m itksnap_dls -N           # expose via ngrok (requires NGROK_AUTHTOKEN env var)
 ```
 
@@ -50,7 +51,7 @@ Publishing to PyPI is automated by `.github/workflows/python-publish.yml`, which
 pip install -e ".[test]" && pytest
 ```
 
-`tests/test_server.py` drives the app with the mock models, and `tests/test_masks.py` checks the v3 mask encoding. The check that `restore_state` is exact with the real nnInteractive model runs only with `ITKSNAP_DLS_TEST_REAL=1` (it needs a GPU and the model; `ITKSNAP_DLS_MODELS_PATH` points at downloaded models).
+`tests/test_server.py` drives the app with the mock models, and `tests/test_masks.py` checks the v3 mask encoding. Two checks with the real nnInteractive model run only with `ITKSNAP_DLS_TEST_REAL=1`: that `restore_state` is exact, and that scribbles and lassos sent as boxes give what whole masks give (they download the model and are slow without a GPU; `ITKSNAP_DLS_MODELS_PATH` points at downloaded models, `ITKSNAP_DLS_TEST_MODEL` picks the weights, e.g. `nnInteractive_v1.0`).
 
 ## Sessions
 
@@ -65,7 +66,7 @@ All server code lives in `itksnap_dls/`:
 | `__main__.py` | CLI entry point; argument parsing, GPU detection, ngrok setup, uvicorn launch |
 | `server.py` | FastAPI app; `/status` and the v2 and older endpoints, which released ITK-SNAP versions use |
 | `api_v3.py` | The v3 endpoints (`/v3/...`), which ITK-SNAP 4.6.2 and later use |
-| `masks.py` | `encode_mask()` and `decode_mask()`: masks as runs within their bounding box (v3) |
+| `masks.py` | `encode_mask()` and `decode_mask()`: masks as runs within their bounding box (v3); `BoxMask`, a mask kept as the voxels of its box, which is how scribbles and lassos reach the models |
 | `config.py` | `SegmentServerConfig` (`global_config`) and `config_hf_backend()` |
 | `segment.py` | The list of models: `get_model_classes()` (real or mock), `get_model_listing()`, `instantiate_model_wrapper()` |
 | `models/base.py` | `ModelWrapper`, the interface every model implements, and `MockModelWrapper` |
@@ -76,6 +77,7 @@ All server code lives in `itksnap_dls/`:
 **Request flow (v3):**
 1. `POST /v3/sessions` with `{"model": "nnInteractive"}` → server instantiates the model, returns `session_id`
 2. `POST /v3/sessions/{session_id}/image` with a gzip-compressed array + JSON metadata → server decodes it to a SimpleITK image, calls `seg.set_image()` and keeps the image in `seg.image`
+   (the nnInteractive weights are `nnInteractive_v2.0`, or what `--nninteractive-model` names; the model ID is `nnInteractive` either way)
 3. `POST /v3/sessions/{session_id}/point` with `{"point": [x, y, z], "foreground": true}` (or `scribble`/`lasso` with a `mask`) → server runs inference, returns the mask as runs (base64 in `"mask"`)
 4. `DELETE /v3/sessions/{session_id}` when done
 
@@ -94,7 +96,7 @@ v3 errors are HTTP status codes with `{"detail": ...}`: 404 unknown session, 400
 See `docs/developer.md` ("REST API") for the full tables. v3:
 
 `GET /status` — health check, returns version and `api_versions` (`[2, 3]`)  
-`GET /v3/models` — list models with their capabilities (dimensions, channels, interaction types, `restore_state`). Note: nnInteractive advertises `"box"`, but there is no box interaction endpoint yet  
+`GET /v3/models` — list models with their capabilities (dimensions, channels, interaction types, `restore_state`) and their information card (`"info"`: `name`, `version`, `url`, `citation`, `license`, each only if known; from `ModelWrapper.info()`). Note: nnInteractive advertises `"box"`, but there is no box interaction endpoint yet  
 `POST /v3/sessions` — JSON `{"model": "nnInteractive" | "SAM2"}`  
 `DELETE /v3/sessions/{session_id}` — frees the session  
 `POST /v3/sessions/{session_id}/image` — multipart: `file` (gzipped raw voxels) + `metadata` (JSON string)  

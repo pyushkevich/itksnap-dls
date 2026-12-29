@@ -4,6 +4,7 @@ import socket
 import ipaddress
 from .server import app
 from .config import global_config
+from .models.nninteractive import nnInteractiveWrapper
 import torch.cuda
 
 def get_args():
@@ -30,6 +31,15 @@ def get_args():
         "--models-path", '-m',
         type=str,
         help="Location where to download deep learning models"
+    )
+
+    # Which nnInteractive weights to use
+    parser.add_argument(
+        "--nninteractive-model",
+        type=str,
+        default=None,
+        help=f"nnInteractive model to use, as named in {nnInteractiveWrapper.HF_REPO_ID} on Hugging Face "
+             f"(default: {nnInteractiveWrapper.HF_MODEL_NAME}; the earlier model is nnInteractive_v1.0)"
     )
 
     # Torch device selection
@@ -161,10 +171,10 @@ if __name__ == "__main__":
     global_config.https_verify = not args.insecure
     global_config.https_enabled = not args.no_network
     global_config.mock_models = args.mock_models
+    global_config.nninteractive_model = args.nninteractive_model
     
     # Special mode to run setup only
     if args.setup_only:
-        from .models.nninteractive import nnInteractiveWrapper
         from .models.sam2 import SAM2Wrapper
         print(f'Running setup only, downloading models to {args.models_path}')
         nni = nnInteractiveWrapper(config=global_config)

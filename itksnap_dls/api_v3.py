@@ -23,7 +23,7 @@ import SimpleITK as sitk
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from .masks import decode_mask, encode_mask
+from .masks import BoxMask, decode_mask_box, encode_mask
 from .segment import get_model_listing, instantiate_model_wrapper
 from .session import session_manager
 
@@ -70,16 +70,16 @@ def read_image(contents: bytes, metadata: str) -> sitk.Image:
         raise HTTPException(status_code=400, detail=f"The image could not be read: {e}")
 
 
-def read_mask(seg, data: bytes) -> sitk.Image:
-    """Read a mask sent by the client onto the grid of the session's image"""
+def read_mask(seg, data: bytes) -> BoxMask:
+    """
+    Read a mask sent by the client, checking that it is inside the session's
+    image. The mask stays in its box: a scribble is tiny next to the image
+    """
     image = get_image(seg)
     try:
-        arr = decode_mask(data, sitk.GetArrayViewFromImage(image).shape[:image.GetDimension()])
+        return decode_mask_box(data, image.GetSize()[::-1])
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    mask = sitk.GetImageFromArray(arr.astype(np.uint8))
-    mask.CopyInformation(image)
-    return mask
 
 
 def result(seg, bbox, t_model):
@@ -254,7 +254,7 @@ async def restore(session_id: str, request: Request):
 
     data = await form["mask"].read()
     n_bytes = len(data)
-    mask = sitk.GetArrayFromImage(read_mask(seg, data)) > 0
+    mask = read_mask(seg, data).to_array()
     prompts = []
     for p in prompt_list:
         if isinstance(p, PointPrompt):
